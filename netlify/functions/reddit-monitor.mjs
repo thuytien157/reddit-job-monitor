@@ -133,6 +133,45 @@ async function sendTelegram(token, chatId, post, matched) {
   }
 }
 
+async function getRedditAccessToken(clientId, clientSecret) {
+  const creds = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
+  const resp = await fetch("https://www.reddit.com/api/v1/access_token", {
+    method: "POST",
+    headers: {
+      Authorization: `Basic ${creds}`,
+      "Content-Type": "application/x-www-form-urlencoded",
+      "User-Agent": "node:tieenz-job-monitor:v1.0 (by /u/tieenz)",
+    },
+    body: "grant_type=client_credentials",
+  });
+  if (!resp.ok) {
+    throw new Error(`Reddit OAuth ${resp.status}`);
+  }
+  const data = await resp.json();
+  return data.access_token;
+}
+
+async function fetchSubredditOAuth(sub, accessToken) {
+  const resp = await fetch(`https://oauth.reddit.com/r/${sub}/new.json?limit=25`, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "User-Agent": "node:tieenz-job-monitor:v1.0 (by /u/tieenz)",
+    },
+  });
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const json = await resp.json();
+  return (json?.data?.children || []).map(({ data }) => ({
+    id: data.id,
+    subreddit: sub,
+    title: data.title || "",
+    body: (data.selftext || "").replace(/\s+/g, " ").trim(),
+    link: `https://www.reddit.com${data.permalink || ""}`,
+    timestamp: data.created_utc ? data.created_utc * 1000 : 0,
+  }));
+}
+
 export default async (req) => {
   const url = new URL(req.url);
   const isTest = url.searchParams.get("test") === "1";
@@ -169,33 +208,38 @@ export default async (req) => {
   const errors = [];
   let sentCount = 0;
 
+  const redditClientId = process.env.REDDIT_CLIENT_ID?.trim();
+  const redditClientSecret = process.env.REDDIT_CLIENT_SECRET?.trim();
+  let accessToken = null;
+
+  if (redditClientId && redditClientSecret) {
+    try {
+      accessToken = await getRedditAccessToken(redditClientId, redditClientSecret);
+    } catch (err) {
+      errors.push(`oauth: ${err.message}`);
+    }
+  }
+
   for (const sub of SUBREDDITS) {
     try {
-      const endpoints = [
-        `https://www.reddit.com/r/${sub}/new.rss?limit=25`,
-        `https://old.reddit.com/r/${sub}/new.rss?limit=25`,
-      ];
-      let resp = null;
-      let lastStatus = 0;
-
-      for (const rssUrl of endpoints) {
-        resp = await fetch(rssUrl, {
+      let posts = [];
+      if (accessToken) {
+        posts = await fetchSubredditOAuth(sub, accessToken);
+      } else {
+        const rssUrl = `https://www.reddit.com/r/${sub}/new/.rss?limit=25`;
+        const resp = await fetch(rssUrl, {
           headers: {
             "User-Agent": "node:tieenz-job-monitor:v1.0 (by /u/tieenz)",
             Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml",
           },
         });
-        lastStatus = resp.status;
-        if (resp.ok) break;
+        if (!resp.ok) {
+          errors.push(`r/${sub}: HTTP ${resp.status}`);
+          continue;
+        }
+        const xmlText = await resp.text();
+        posts = parseAtomEntries(xmlText, sub);
       }
-
-      if (!resp || !resp.ok) {
-        errors.push(`r/${sub}: HTTP ${lastStatus}`);
-        continue;
-      }
-
-      const xmlText = await resp.text();
-      const posts = parseAtomEntries(xmlText, sub);
 
       for (const post of posts) {
         if (!isTest && post.timestamp && post.timestamp < cutoffMs) {
