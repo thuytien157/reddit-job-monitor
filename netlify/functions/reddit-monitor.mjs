@@ -141,6 +141,7 @@ export default async (req) => {
 
   const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
   const chatId = process.env.TELEGRAM_CHAT_ID?.trim();
+  const isPing = url.searchParams.get("ping") === "1";
 
   if (!token || !chatId) {
     return Response.json(
@@ -149,20 +150,47 @@ export default async (req) => {
     );
   }
 
+  if (isPing) {
+    await sendTelegram(
+      token,
+      chatId,
+      {
+        subreddit: "test",
+        title: "Telegram Bot Connected!",
+        body: "Your Netlify Reddit Job Monitor is connected to Telegram.",
+        link: "https://caocao1.netlify.app",
+      },
+      ["connected"]
+    );
+    return Response.json({ ok: true, mode: "ping", sent: 1 });
+  }
+
   const results = [];
   const errors = [];
   let sentCount = 0;
 
   for (const sub of SUBREDDITS) {
     try {
-      const rssUrl = `https://www.reddit.com/r/${sub}/new/.rss?limit=25`;
-      const resp = await fetch(rssUrl, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (compatible; TieenzJobMonitor/1.0)",
-        },
-      });
-      if (!resp.ok) {
-        errors.push(`r/${sub}: HTTP ${resp.status}`);
+      const endpoints = [
+        `https://www.reddit.com/r/${sub}/new.rss?limit=25`,
+        `https://old.reddit.com/r/${sub}/new.rss?limit=25`,
+      ];
+      let resp = null;
+      let lastStatus = 0;
+
+      for (const rssUrl of endpoints) {
+        resp = await fetch(rssUrl, {
+          headers: {
+            "User-Agent": "node:tieenz-job-monitor:v1.0 (by /u/tieenz)",
+            Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml",
+          },
+        });
+        lastStatus = resp.status;
+        if (resp.ok) break;
+      }
+
+      if (!resp || !resp.ok) {
+        errors.push(`r/${sub}: HTTP ${lastStatus}`);
         continue;
       }
 
